@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Home Automation",
 ]
 dependencies = [
-    "ovos-PHAL-plugin-calendar>=0.1.3",
+    "ovos-PHAL-plugin-calendar>=0.1.4",
     "websocket-client>=1.6",
 ]
 
