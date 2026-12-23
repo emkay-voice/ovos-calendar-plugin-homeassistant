@@ -20,6 +20,13 @@ Reading is Home Assistant's REST API (``/api/states``, ``/api/calendars``,
 WebSocket API (``calendar/event/*`` - only there can an event be changed or
 removed), list items through the ``todo`` services.
 
+A new list is made as a *Local to-do* (the config flow Home Assistant's own
+page uses), when the login is an administrator's. A list another service
+brings says which: ``where`` is "Todoist", "Bring!" …
+
+The login is looked up again when it is used, so a Home Assistant connected
+later - or anew - needs no restart.
+
 A recurring event is answered as its occurrences, all with the series' id.
 Changing one changes it from that occurrence on; removing one removes the
 series.
@@ -28,6 +35,7 @@ Configuration (the manager's ``sources.homeassistant``)::
 
     {"url": "http://homeassistant.local:8123",      # only for another HA
      "credentials_file": "/data/ha.json",            # optional
+     "calendars": true,                              # false: only its lists
      "people": {"calendar.emil": "Emil"}}            # whose a calendar is
 """
 from __future__ import annotations
@@ -46,6 +54,11 @@ from ovos_phal_plugin_calendar.source import CalendarSource, SourceError
 from ovos_phal_plugin_calendar.times import local_tz, parse
 
 TIMEOUT = 15
+READ_TIMEOUT = 4                # someone is waiting for the answer
+DOWN_FOR = 20                   # seconds not asked again when it couldn't be reached
+ABOUT_FOR = 600                 # seconds what Home Assistant says about its lists is kept
+#: to-do lists Home Assistant keeps itself; the others are another service's
+OWN_LISTS = ("local_todo", "shopping_list")
 STATES_FOR = 60                 # seconds the entity list is kept before asking again
 POLL_DAYS = 31                  # how far ahead poll() looks for changed events
 
@@ -107,21 +120,33 @@ class HomeAssistantSource(CalendarSource):
     def __init__(self, config=None, secrets=None, state_dir=None, bus=None):
         super().__init__(config, secrets, state_dir, bus)
         self.url, self.token = credentials(self.config, self.secrets)
+        self._down_until = 0.0
+        self._about: tuple[float, dict] = (0.0, {})
         self.people = dict(self.config.get("people") or {})
         self._states: tuple[float, list] = (0.0, [])
         self._seen: dict[str, dict] = {}         # event id -> the last occurrence answered
         self._digests: dict[str, str] = {}       # calendar or list id -> what poll() saw
 
     # ---- talking to Home Assistant --------------------------------------------------
-    def _http(self, method: str, path: str, body=None):
-        if not self.url or not self.token:
-            raise SourceError("source_unavailable", "no Home Assistant connection")
+    def _login(self) -> None:
+        """The login as it is now; nobody has connected one: this source is left out quietly."""
+        url, token = credentials(self.config, self.secrets)
+        if (url, token) != (self.url, self.token):
+            self.url, self.token = url, token
+            self._down_until, self._states, self._about = 0.0, (0.0, []), (0.0, {})
+        if not url or not token:
+            raise SourceError("not_connected", "no Home Assistant connection")
+        if time.time() < self._down_until:
+            raise SourceError("source_unavailable", "Home Assistant can't be reached")
+
+    def _http(self, method: str, path: str, body=None, timeout: float = TIMEOUT):
+        self._login()
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method,
                                      headers={"Authorization": f"Bearer {self.token}",
                                               "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")[:200]
@@ -133,6 +158,7 @@ class HomeAssistantSource(CalendarSource):
                 raise SourceError("invalid", text or "Home Assistant said no")
             raise SourceError("source_unavailable", f"Home Assistant answered {e.code}")
         except (urllib.error.URLError, OSError) as e:
+            self._down_until = time.time() + DOWN_FOR
             raise SourceError("source_unavailable", f"Home Assistant can't be reached: {e}")
         try:
             return json.loads(raw) if raw else None
@@ -140,9 +166,8 @@ class HomeAssistantSource(CalendarSource):
             raise SourceError("source_unavailable", "Home Assistant's answer isn't JSON")
 
     def _ws(self, msg: dict):
-        """One command over Home Assistant's WebSocket API (for changing calendar events)."""
-        if not self.url or not self.token:
-            raise SourceError("source_unavailable", "no Home Assistant connection")
+        """One command over Home Assistant's WebSocket API (changing calendar events, whose a list is)."""
+        self._login()
         try:
             import websocket          # websocket-client
         except ImportError:
@@ -180,12 +205,13 @@ class HomeAssistantSource(CalendarSource):
 
     def _service(self, domain: str, service: str, data: dict, response: bool = False):
         path = f"/api/services/{domain}/{service}" + ("?return_response" if response else "")
-        return self._http("POST", path, data)
+        return self._http("POST", path, data, READ_TIMEOUT if response else TIMEOUT)
 
     def _entities(self, domain: str) -> list:
+        self._login()
         at, states = self._states
         if time.time() - at > STATES_FOR:
-            states = self._http("GET", "/api/states") or []
+            states = self._http("GET", "/api/states", timeout=READ_TIMEOUT) or []
             self._states = (time.time(), states)
         return [s for s in states if str(s.get("entity_id", "")).startswith(domain + ".")]
 
@@ -204,6 +230,8 @@ class HomeAssistantSource(CalendarSource):
 
     # ---- calendars -------------------------------------------------------------------
     def calendars(self) -> list:
+        if self.config.get("calendars", True) is False:
+            return []
         out = []
         for s in self._entities("calendar"):
             eid = s["entity_id"]
@@ -318,13 +346,64 @@ class HomeAssistantSource(CalendarSource):
         self._seen.pop(event_id, None)
 
     # ---- lists -----------------------------------------------------------------------
+    def _registry(self) -> dict:
+        """entity id -> its entry in Home Assistant's registry, for the to-do lists."""
+        return {e["entity_id"]: e for e in self._ws({"type": "config/entity_registry/list"}) or []
+                if str(e.get("entity_id", "")).startswith("todo.")}
+
+    def _known_about(self) -> dict:
+        """{"whose": {list id: the service it is from}, "admin": may this login make lists}
+
+        Nice to know, never needed: a Home Assistant that won't say is asked again later."""
+        at, about = self._about
+        if time.time() - at <= ABOUT_FOR and all(s["entity_id"] in about["seen"] for s in self._entities("todo")):
+            return about
+        about = {"whose": {}, "admin": False, "seen": {s["entity_id"] for s in self._entities("todo")}}
+        try:
+            about["admin"] = bool((self._ws({"type": "auth/current_user"}) or {}).get("is_admin"))
+            others = {eid: e["platform"] for eid, e in self._registry().items()
+                      if e.get("platform") and e["platform"] not in OWN_LISTS}
+            if others:
+                found = self._ws({"type": "manifest/list", "integrations": sorted(set(others.values()))}) or []
+                names = {m["domain"]: m.get("name") for m in found}
+                about["whose"] = {eid: names.get(p) or p for eid, p in others.items()}
+        except SourceError:
+            pass
+        self._about = (time.time(), about)
+        return about
+
+    def list_places(self) -> list:
+        self._entities("todo")                                # raises when it can't be reached
+        return [{"id": "", "title": self.display_name, "kind": "service"}] if self._known_about()["admin"] else []
+
     def lists(self) -> list:
         out = []
         for s in self._entities("todo"):
             eid = s["entity_id"]
-            out.append({"id": eid, "title": (s.get("attributes") or {}).get("friendly_name") or eid,
-                        "writable": bool(self._features(eid) & TODO_CREATE)})
+            li = {"id": eid, "title": (s.get("attributes") or {}).get("friendly_name") or eid,
+                  "writable": bool(self._features(eid) & TODO_CREATE)}
+            whose = self._known_about()["whose"].get(eid)
+            out.append(dict(li, where=whose) if whose else li)
         return out
+
+    def add_list(self, title: str) -> dict:
+        """A Local to-do in Home Assistant, made as its own page makes one."""
+        if not self._known_about()["admin"]:
+            raise SourceError("read_only", "only an administrator's login can make lists in Home Assistant")
+        flows = "/api/config/config_entries/flow"
+        flow = self._http("POST", flows, {"handler": "local_todo", "show_advanced_options": False}) or {}
+        done = self._http("POST", f"{flows}/{flow.get('flow_id')}", {"todo_list_name": title}) or {}
+        if done.get("type") != "create_entry":
+            raise SourceError("invalid", done.get("reason") or "Home Assistant didn't make the list")
+        entry = (done.get("result") or {}).get("entry_id")
+        for _ in range(10):                                   # its entity comes a moment later
+            for eid, e in self._registry().items():
+                if e.get("config_entry_id") == entry:
+                    self._states = (0.0, [])
+                    if any(s["entity_id"] == eid for s in self._entities("todo")):
+                        return {"id": eid, "title": title, "writable": True}
+            time.sleep(0.3)
+        raise SourceError("source_unavailable", "Home Assistant made the list, but it didn't show up")
 
     def _raw_items(self, list_id: str) -> list:
         answer = self._service("todo", "get_items", {"entity_id": list_id}, response=True) or {}
