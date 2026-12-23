@@ -26,8 +26,16 @@ Made for [Emkay](https://emkay.ai), and works on any OVOS with the calendar plug
 
 What each entity allows is Home Assistant's own (`supported_features`): a
 holiday calendar is read only, a Bring! list may not let you remove items, the
-local calendar and the shopping list allow everything. Lists themselves are
-made in Home Assistant, not here.
+local calendar and the shopping list allow everything. A new list is made
+as a *Local to-do* in Home Assistant, when the login is an administrator's
+("make a wish list for Mathias" – "in the house or in Home Assistant?"). A
+list from another service says which it is, so two shopping lists can be told
+apart: "the one in Todoist or the one in Home Assistant?" Such lists are made
+in their own app.
+
+Only want the lists, because the same calendars already come with CalDAV? Turn
+off *Its calendars too* on the panel's Calendar page, or set
+`"calendars": false`.
 
 A repeating event is answered as its occurrences, all with the series' id.
 Changing one changes it from that occurrence on; removing one removes the

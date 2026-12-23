@@ -108,10 +108,49 @@ def test_the_shopping_list(plugin, bus, ha):
     assert any(m.data["ids"] == ["homeassistant:todo.indkob"] for m in bus.all("ovos.lists.changed"))
 
 
-def test_a_list_home_assistant_cannot_make(plugin, bus):
+def test_a_new_list_in_home_assistant(plugin, bus, ha):
     plugin()
+    got = bus.ask("ovos.lists.get")
+    assert {"id": "homeassistant", "title": "Home Assistant", "kind": "service"} in got["places"]
+    made = bus.ask("ovos.lists.add", {"title": "Ønskeliste til Mathias", "source": "homeassistant"})
+    assert made["ok"], made
+    assert made["list"]["title"] == "Ønskeliste til Mathias" and made["list"]["where"] == "Home Assistant"
+    assert bus.ask("ovos.lists.item.add", {"list": made["list"]["id"], "text": "Lego"})["ok"]
+    assert [it["summary"] for it in ha.todos[made["list"]["id"].split(":", 1)[1]]] == ["Lego"]
+
+
+def test_a_login_that_may_not_make_lists(plugin, bus, ha):
+    ha.admin = False
+    plugin()
+    assert [pl["id"] for pl in bus.ask("ovos.lists.get")["places"]] == ["my"]
     made = bus.ask("ovos.lists.add", {"title": "Ønsker", "source": "homeassistant"})
     assert made["error"]["code"] == "read_only"
+
+
+def test_whose_a_list_is(plugin, bus):
+    plugin()
+    where = {li["title"]: li["where"] for li in bus.ask("ovos.lists.get")["lists"]}
+    assert where == {"Indkøb": "Home Assistant", "Bring": "Bring!"}
+
+
+def test_only_the_lists(plugin, bus, ha):
+    plugin(source={"url": ha.url, "token": TOKEN, "calendars": False})
+    assert all(c["source"] != "homeassistant" for c in bus.ask("ovos.calendar.calendars.get")["calendars"])
+    assert len(bus.ask("ovos.lists.get")["lists"]) == 2
+
+
+def test_connected_while_it_runs_and_away_again(plugin, bus, ha, tmp_path):
+    login = tmp_path / "ha.json"
+    plugin(source={"credentials_file": str(login)})
+    got = bus.ask("ovos.lists.get")
+    assert got["lists"] == [] and got["away"] == []              # nobody connected one: no trouble
+    login.write_text(json.dumps({"url": ha.url, "token": TOKEN}))
+    assert len(bus.ask("ovos.lists.get")["lists"]) == 2
+    login.write_text(json.dumps({"url": "http://127.0.0.1:9", "token": TOKEN}))
+    assert bus.ask("ovos.lists.get")["away"] == ["Home Assistant"]
+    assert bus.ask("ovos.lists.items.get", {"list": "indkøb"})["error"]["away"] == ["Home Assistant"]
+    login.write_text(json.dumps({"url": ha.url, "token": TOKEN}))
+    assert bus.ask("ovos.lists.get")["away"] == []
 
 
 def test_no_connection_takes_nothing_else_down(plugin, bus, ha):

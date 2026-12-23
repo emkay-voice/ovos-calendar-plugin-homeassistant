@@ -39,6 +39,8 @@ class FakeHA:
         }
         self.todos = {"todo.indkob": [{"uid": "m1", "summary": "mælk", "status": "needs_action"}],
                       "todo.bring": []}
+        self.platforms = {"todo.indkob": "local_todo", "todo.bring": "bring"}
+        self.admin = True
         self.ws_log = []
         self.requests = 0
         self.url = ""
@@ -56,6 +58,20 @@ class FakeHA:
         path = request.path
         if path == "/api/states":
             return web.json_response(self.states)
+        if path == "/api/config/config_entries/flow":
+            if not self.admin:
+                return web.Response(status=401)
+            return web.json_response({"type": "form", "flow_id": "f1", "step_id": "user"})
+        if path == "/api/config/config_entries/flow/f1":
+            title = (await request.json())["todo_list_name"]
+            eid = "todo." + title.lower().replace(" ", "_")
+            if eid in self.todos:
+                return web.json_response({"type": "abort", "reason": "already_configured"})
+            self.todos[eid] = []
+            self.platforms[eid] = "local_todo"
+            self.states.append({"entity_id": eid, "state": "0",
+                                "attributes": {"friendly_name": title, "supported_features": 127}})
+            return web.json_response({"type": "create_entry", "title": title, "result": {"entry_id": "e-" + eid}})
         if path.startswith("/api/calendars/"):
             eid = path.rsplit("/", 1)[1]
             if eid not in self.events:
@@ -132,6 +148,12 @@ class FakeHA:
         def err(code, message):
             return {"id": msg["id"], "type": "result", "success": False,
                     "error": {"code": code, "message": message}}
+        if msg["type"] == "auth/current_user":
+            return ok({"name": "Emkay", "is_admin": self.admin})
+        if msg["type"] == "config/entity_registry/list":
+            return ok([{"entity_id": e, "platform": p, "config_entry_id": "e-" + e} for e, p in self.platforms.items()])
+        if msg["type"] == "manifest/list":
+            return ok([{"domain": d, "name": {"bring": "Bring!"}.get(d, d)} for d in msg["integrations"]])
         events = self.events.get(msg.get("entity_id"))
         if events is None:
             return err("not_found", "no such calendar")
