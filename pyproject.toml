@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ovos-calendar-plugin-homeassistant"
-version = "0.1.0a1"
+version = "0.1.0"
 description = "Home Assistant's calendars and to-do lists for ovos-PHAL-plugin-calendar - and with them Google, CalDAV, Microsoft 365, Todoist, Bring! and more - with the login the device already has. Made for Emkay."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Home Automation",
 ]
 dependencies = [
-    "ovos-PHAL-plugin-calendar>=0.1.4",
+    "ovos-PHAL-plugin-calendar>=0.1.5",
     "websocket-client>=1.6",
 ]
 
